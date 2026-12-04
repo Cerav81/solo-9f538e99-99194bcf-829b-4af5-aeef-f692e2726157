@@ -1,0 +1,71 @@
+# 纽约 01:30 CronJob 补跑演练 —— Docker Compose
+#
+# 启动：  docker compose up --build
+# 控制器 / Swagger： http://localhost:8000/docs
+# 模拟 K8s API：     http://localhost:8001/docs （可选，仅用于直接查看模拟 API）
+# 重启控制器（保留 SQLite 状态，模拟控制器进程重启）：
+#   docker compose restart controller
+# 清理：  docker compose down -v   （-v 同时删除数据卷）
+
+name: cron-drill
+
+services:
+  # 模拟的 Kubernetes API Server（Batch/v1 Job 的查询与创建，SQLite 持久化）
+  api:
+    build: .
+    image: cron-drill:latest
+    command:
+      - uvicorn
+      - app.api_server:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    environment:
+      DRILL_DB_DIR: /data
+      DRILL_API_DB: /data/k8s_api.db
+    volumes:
+      - drill-data:/data
+    ports:
+      # 仅绑定本机，方便排查；控制器走容器网络 http://api:8001
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+  # CronJob 控制器演练台：FastAPI + /docs + 时钟/轮次/故障注入/查询
+  controller:
+    build: .
+    image: cron-drill:latest
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      DRILL_DB_DIR: /data
+      DRILL_CONTROLLER_DB: /data/controller.db
+      K8S_API_BASE_URL: http://api:8001
+    volumes:
+      - drill-data:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  drill-data:
