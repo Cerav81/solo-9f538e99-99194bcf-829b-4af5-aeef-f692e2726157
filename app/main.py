@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
@@ -26,14 +27,25 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 
 from . import settings
+from .cleanup import run_cleanup_batch
 from .controller_db import ControllerStore
 from .k8s_client import DrillK8sClient
 from .reconcile import run_round
-from .schemas import ClockAdvanceIn, DrillConfigIn, FaultIn, RoundIn
+from .schemas import (
+    CleanupBatchIn,
+    ClockAdvanceIn,
+    DrillConfigIn,
+    FaultIn,
+    RoundIn,
+)
 from .timeplan import build_plan, describe_slot, parse_iso_utc, to_iso_utc
 
 store = ControllerStore(settings.CONTROLLER_DB)
 client = DrillK8sClient(settings.K8S_API_BASE_URL, store)
+
+# 补跑轮次与清理批次共用的进程内动作锁：二者都会改计划点状态/调 API，
+# 串行化后可保证“已存档计划点不会再被补跑建成 Job”，即使两个请求同时到达。
+_action_lock = threading.RLock()
 
 
 @asynccontextmanager
@@ -64,6 +76,7 @@ app = FastAPI(
         {"name": "时钟", "description": "手动推进演练用虚拟时钟"},
         {"name": "故障注入", "description": "模拟创建请求未落库断开 / 建成后丢回执"},
         {"name": "控制器轮次", "description": "按 API Server 调用额度执行恢复轮次、重启控制器"},
+        {"name": "Job 批量清理", "description": "按计划点 ID 批量清理已完成巡检 Job（先存档后删除，可模拟存档失败）"},
         {"name": "查询", "description": "计划点建成状态、轮次与逐次 API 调用台账、Markdown 报告"},
         {"name": "K8s API", "description": "被模拟的 Kubernetes Batch/v1 Job API"},
         {"name": "模拟 API", "description": "模拟 API Server 自身健康检查"},
@@ -149,6 +162,8 @@ def root() -> dict[str, Any]:
             "POST /api/fault 可选：注入断开/丢回执故障",
             "POST /api/controller/round 按 API 额度执行恢复轮次",
             "POST /api/controller/restart 重启控制器（或 docker compose restart controller）",
+            "POST /api/cleanup/batch 按计划点 ID 批量清理巡检 Job（先存档后删除）",
+            "GET /api/archives 查看已清理 Job 的存档执行结果",
             "GET /api/overview 查看计划点建成情况与各轮调用",
         ],
     }
@@ -348,7 +363,8 @@ def run_controller_round(body: RoundIn) -> dict[str, Any]:
             ),
         )
     try:
-        result = run_round(store, client, quota=body.quota, now=now, note=body.note)
+        with _action_lock:
+            result = run_round(store, client, quota=body.quota, now=now, note=body.note)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     result["clock_utc"] = now_iso
@@ -387,12 +403,108 @@ def controller_events() -> dict[str, Any]:
     return {"items": store.list_events(limit=100)}
 
 
+# --------------------------------------------------------------------------- cleanup
+@app.post("/api/cleanup/batch", tags=["Job 批量清理"],
+          summary="按计划点 ID 批量清理巡检 Job（先把实际对象存入控制器 SQLite，再删除）")
+def cleanup_batch(body: CleanupBatchIn) -> dict[str, Any]:
+    cfg = store.get_config()
+    if cfg is None:
+        raise HTTPException(status_code=409, detail="尚未配置演练，请先 POST /api/drill/config")
+    now_iso = store.get_clock()
+    if not now_iso:
+        raise HTTPException(status_code=409, detail="虚拟时钟尚未初始化")
+
+    requested = list(dict.fromkeys(body.slot_uids))
+    known = {s["slot_uid"] for s in store.list_slots()}
+    unknown = [u for u in requested if u not in known]
+    if unknown:
+        raise HTTPException(
+            status_code=422,
+            detail=f"以下 slot_uid 不属于当前演练计划: {unknown}；"
+                   "可先 GET /api/slots 查看可选计划点",
+        )
+    fault_targets = body.simulate_archive_failure_for or []
+    unknown_fault = [u for u in fault_targets if u not in known]
+    if unknown_fault:
+        raise HTTPException(
+            status_code=422,
+            detail=f"simulate_archive_failure_for 中的 slot_uid 不在计划内: {unknown_fault}",
+        )
+
+    # 与补跑轮次互斥；存档失败故障随本批一次性武装、逐项消费
+    with _action_lock:
+        if fault_targets:
+            store.set_archive_fault(fault_targets)
+        try:
+            result = run_cleanup_batch(
+                store, client, slot_uids=requested, now=parse_iso_utc(now_iso),
+                note=body.note,
+            )
+        finally:
+            store.clear_archive_fault()
+    result["simulate_archive_failure_for"] = fault_targets
+    return result
+
+
+@app.get("/api/cleanup/batches", tags=["Job 批量清理"], summary="清理批次历史（含重启后续跑记录）")
+def list_cleanup_batches() -> dict[str, Any]:
+    batches = store.list_cleanup_batches(limit=100)
+    for b in batches:
+        b["items"] = store.list_cleanup_items(b["id"])
+    return {"count": len(batches), "items": batches}
+
+
+@app.get("/api/cleanup/batches/{batch_id}", tags=["Job 批量清理"],
+         summary="单个清理批次详情与逐项回执")
+def get_cleanup_batch(batch_id: int) -> dict[str, Any]:
+    batch = store.get_cleanup_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail=f"清理批次 {batch_id} 不存在")
+    return {
+        "batch": batch,
+        "items": store.list_cleanup_items(batch_id),
+        "api_calls": [
+            c for c in store.list_calls(limit=2000)
+            if c.get("cleanup_batch_id") == batch_id
+        ],
+    }
+
+
+@app.get("/api/archives", tags=["Job 批量清理"],
+         summary="已存档的 Job 执行结果（实际 Job 名/完成时间/终态/完整对象）")
+def list_archives(slot_uid: str | None = None) -> dict[str, Any]:
+    archives = store.list_archives()
+    if slot_uid:
+        archives = [a for a in archives if a["slot_uid"] == slot_uid]
+    return {"count": len(archives), "items": archives}
+
+
+@app.get("/api/archives/{slot_uid}", tags=["Job 批量清理"],
+         summary="按计划点查询单个 Job 存档（Job 删除后仍可查到执行结果）")
+def get_archive(slot_uid: str) -> dict[str, Any]:
+    archive = store.get_archive(slot_uid)
+    if archive is None:
+        raise HTTPException(status_code=404, detail=f"计划点 {slot_uid} 尚无 Job 存档")
+    return archive
+
+
 # --------------------------------------------------------------------------- queries
-@app.get("/api/slots", tags=["查询"], summary="各计划点及是否实际建成")
+@app.get("/api/slots", tags=["查询"], summary="各计划点及是否实际建成（含清理存档信息）")
 def list_slots(status: str | None = None) -> dict[str, Any]:
     slots = store.list_slots()
     if status:
         slots = [s for s in slots if s["status"] == status]
+    for s in slots:
+        archive = store.get_archive(s["slot_uid"])
+        s["archive"] = None if archive is None else {
+            "archived": True,
+            "job_name": archive["job_name"],
+            "completion_time": archive["completion_time"],
+            "terminal_phase": archive["terminal_phase"],
+            "delete_status": archive["delete_status"],
+            "source": archive["source"],
+            "archived_real": archive["archived_real"],
+        }
     return {"count": len(slots), "items": slots}
 
 
@@ -443,6 +555,8 @@ def overview() -> dict[str, Any]:
         "slot_status_counts": status_counts,
         "slots": slots,
         "rounds": rounds,
+        "cleanup_batches": store.list_cleanup_batches(limit=20),
+        "archives": store.list_archives(),
         "fault": {**fault, "active": fault["mode"] != "off" and bool(fault["armed"])},
         "events": store.list_events(limit=15),
     }
@@ -503,4 +617,37 @@ def markdown_report() -> str:
         lines.append("")
         lines.append(f"摘要：{r.get('summary') or ''}")
         lines.append("")
+
+    archives = store.list_archives()
+    lines.append("## 巡检 Job 清理存档（删除后仍可查执行结果）\n")
+    if not archives:
+        lines.append("（尚无清理存档）")
+    else:
+        lines.append("| slot_uid | 实际 Job 名 | 终态 | 完成时间 | 存档来源 | 删除状态 | 存档时间(真实) |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for a in archives:
+            lines.append(
+                f"| {a['slot_uid']} | `{a['job_name']}` | {a['terminal_phase']} | "
+                f"{a.get('completion_time') or '—'} | {a['source']} | "
+                f"{a['delete_status']} | {a['archived_real']} |"
+            )
+    lines.append("")
+    batches = store.list_cleanup_batches(limit=100)
+    if batches:
+        lines.append("### 清理批次回执\n")
+        for b in reversed(batches):
+            lines.append(
+                f"**批次 #{b['id']}** — {b['status']}；计划点："
+                f"{', '.join(b['slot_uid_list'])}；{b.get('summary') or ''}"
+            )
+            lines.append("")
+            lines.append("| 序号 | slot_uid | Job 名 | 结果 | 是否删除 / 未删原因 |")
+            lines.append("|---|---|---|---|---|")
+            for it in store.list_cleanup_items(b["id"]):
+                mark = "已删" if it["deleted"] else f"未删：{it['reason'] or it['outcome']}"
+                lines.append(
+                    f"| {it['seq']} | {it['slot_uid']} | `{it.get('job_name') or '—'}` | "
+                    f"{it['outcome']} | {mark} |"
+                )
+            lines.append("")
     return "\n".join(lines)

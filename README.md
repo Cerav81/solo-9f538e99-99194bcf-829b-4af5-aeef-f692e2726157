@@ -13,7 +13,11 @@
   2. Job **建成后丢失回执**；
 - 恢复按**轮（round）**进行，每轮可设 **API Server 调用额度**，查询与创建都扣额度，
   用尽即停、下一轮继续；
-- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**。
+- 查询接口展示**各计划点是否实际建成**以及**每一轮的逐次调用台账**；
+- 演练结束可在 `/docs` **批量清理巡检 Job**：按计划点 ID 选 Job，**先把实际 Job 名、
+  完成时间、终态与完整对象存入控制器自己的 SQLite，再发删除**；只清理模拟 API 上
+  **归属相符且已完成**的 Job；可模拟存档失败（该 Job 必须保留）；重启后重提同一批
+  可继续清理，计划点查询仍能看到已存档的执行结果。
 
 ---
 
@@ -38,18 +42,22 @@
 
 | 服务 | 入口 | 端口 | 数据库 | 职责 |
 |---|---|---|---|---|
-| `api`（模拟 Kubernetes API Server） | `app/api_server.py` | 8001 | `/data/k8s_api.db` | 实现 Batch/v1 Job 的 `GET 列表（labelSelector）/ POST 创建 / GET 单个`；Job 表 `name` 主键 + `drill/slot-uid` 唯一；记录 API 请求日志；提供 `/sim/jobs`、`/sim/requests`、`/sim/reset` |
-| `controller`（演练控制器） | `app/main.py` | 8000 | `/data/controller.db` | `/docs` 操作面；场景配置、虚拟时钟、故障注入、轮次执行、重启、全部查询与 Markdown 报告 |
+| `api`（模拟 Kubernetes API Server） | `app/api_server.py` | 8001 | `/data/k8s_api.db` | 实现 Batch/v1 Job 的 `GET 列表（labelSelector）/ POST 创建 / GET 单个 / DELETE 删除`；Job 表 `name` 主键 + `drill/slot-uid` 唯一；记录 API 请求日志；提供 `/sim/jobs`、`/sim/requests`、`/sim/reset` |
+| `controller`（演练控制器） | `app/main.py` | 8000 | `/data/controller.db` | `/docs` 操作面；场景配置、虚拟时钟、故障注入、轮次执行、**Job 批量清理（先存档后删除）**、重启、全部查询与 Markdown 报告 |
 
 控制器通过真实 HTTP（`httpx`）调用 API 服务，Compose 内地址为
 `http://api:8001`，本地双进程为 `http://127.0.0.1:8001`。
 **控制器重启不触碰 API 库**——这是“建成后丢回执，重启后靠查询对账去重”的基础。
 
 控制器 SQLite 表：`config`（场景参数）、`clock_state`（虚拟时钟）、
-`schedule_slots`（计划点与状态）、`rounds`（轮次与额度用量）、
-`api_calls`（逐次调用台账：查询/创建、HTTP 状态、结果、是否实际发出、扣费）、
-`fault_state`（故障武装状态）、`controller_events`（启动/重启/配置/时钟事件）。
-所有状态落盘，进程重启后完整恢复。
+`schedule_slots`（计划点与状态，含 `archived` 终态）、`rounds`（轮次与额度用量）、
+`api_calls`（逐次调用台账：查询/创建/删除、HTTP 状态、结果、是否实际发出、扣费；
+清理调用的 `round_id` 为空、靠 `cleanup_batch_id` 关联）、
+`fault_state`（故障武装状态，含一次性“模拟存档失败”）、
+`controller_events`（启动/重启/配置/时钟/清理事件）、
+`job_archives`（清理前存档：实际 Job 名、完成时间、终态、完整对象、删除状态）、
+`cleanup_batches` / `cleanup_items`（清理批次与逐项回执）。
+所有状态落盘，进程重启后完整恢复（schema 升级到 v2 时自动迁移旧库）。
 
 ### 3. 轮次、额度与过期规则（`app/reconcile.py`）
 
@@ -248,6 +256,73 @@ curl -s http://localhost:8001/sim/jobs         # 模拟 API 中实际建成的 J
 curl -s http://localhost:8001/sim/requests     # API 收到的请求日志（佐证断开的 POST 未到达）
 ```
 
+### 步骤 7：批量清理巡检 Job（先存档、后删除）
+
+演练确认 Job 都已完成后，在 `/docs` 调 `POST /api/cleanup/batch`，**按本次演练的
+计划点 ID（`slot_uid`）选 Job**：
+
+```json
+{
+  "slot_uids": ["0130-20261101T0530Z", "0130-20261101T0630Z"],
+  "note": "演练结束批量清理"
+}
+```
+
+控制器对每个计划点严格按以下顺序处理（详见 `app/cleanup.py`）：
+
+1. **查对象**：先按 `drill/slot-uid` 标签 list，查不到再按稳定 Job 名 GET；
+2. **双重校验**：只处理模拟 API 上**归属相符**（namespace、`drill/slot-uid`、
+   `app.kubernetes.io/managed-by` 都对得上）且**已完成**（`status.phase` 为
+   `Succeeded/Failed` 终态）的 Job；归属不符、仍在运行的一律不动并在回执说明原因；
+3. **先存档**：把**实际 Job 名、完成时间、终态与完整 Job 对象**写入控制器 SQLite
+   （`job_archives` 表），同一事务把计划点置为 `archived` 终态；
+   即使当初“建成丢回执”，这里也以 API 上的**实际对象**为准存档（`source=live_api_object`）；
+4. **后删除**：存档落盘后才发 `DELETE`；删除失败/404 都记录在案，404 视为已不存在
+   （幂等删除），存档不受影响。
+
+**模拟存档失败**（演练用）：在请求里指定批中一项，
+
+```json
+{
+  "slot_uids": ["0130-20261101T0530Z", "0130-20261101T0630Z"],
+  "simulate_archive_failure_for": ["0130-20261101T0530Z"]
+}
+```
+
+该项在写存档**之前**失败、**绝不发 DELETE，Job 必须保留**；同批其余项可正常先删。
+后续再提一批（不带故障注入）即可续清保留项，已删项幂等返回 `already_deleted_archived`。
+
+**回包逐项说明是否已删和未删原因**，`outcome` 取值：
+
+| outcome | 含义 | deleted |
+|---|---|---|
+| `deleted` / `deleted_already_absent` | 已存档并删除（后者指删除时 API 告知对象已不存在） | true |
+| `already_deleted_archived` | 重提批次：此前已存档并删除，幂等返回，不再发 DELETE | true |
+| `archive_failed_job_kept` | 模拟存档失败，Job 保留，未发 DELETE | false |
+| `not_found_kept` | API 上无此 Job（已被他处删或从未建成），无对象可存档 | false |
+| `not_terminal_kept` | Job 未进入终态，只清理已完成 Job | false |
+| `ownership_mismatch_kept` | API 对象归属标签与计划点不符，拒绝删除他人对象 | false |
+| `delete_failed_archive_kept` / `api_error_job_kept` | 已存档但删除请求失败 / 查询出错，保留待续 | false |
+| `unknown_slot_kept` | slot_uid 不在当前演练计划内（HTTP 层通常先 422 拦截） | false |
+
+**清理与补跑互斥**：控制器用进程内动作锁把“恢复轮次”和“清理批次”串行化，
+且 `archived` 是调和终态（`reconcile.py` 内还有一道硬护栏）——**已存档的计划点
+不能再建 Job，即使补跑轮次与清理同时发起**。
+
+**重启可续**：批次、逐项回执、存档全部在 SQLite。`docker compose restart controller`
+后重提同一批，已删项幂等返回、存档成功但未删项继续补删；`GET /api/slots` 与
+`GET /api/archives/{slot_uid}` 在 Job 删除后仍能查到执行结果。
+
+配套查询端点：
+
+```bash
+curl -s http://localhost:8000/api/cleanup/batches          # 批次历史（含逐项回执）
+curl -s http://localhost:8000/api/cleanup/batches/1        # 单批详情 + 本批 API 调用台账
+curl -s http://localhost:8000/api/archives                 # 全部 Job 存档
+curl -s http://localhost:8000/api/archives/0130-20261101T0530Z
+curl -s http://localhost:8001/sim/jobs                     # 核对模拟 API 上 Job 确实已删
+```
+
 ---
 
 ## 五、实测结果（本环境真实执行）
@@ -258,18 +333,22 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 
 ### 1. 自动化测试
 
-- `pytest tests/ -q`：**13 passed**
+- `pytest tests/ -q`：**20 passed**
   - `tests/test_timeplan.py`（7 项）：拨回日双瞬间/偏移/fold、Job 名稳定、
     相邻日偏移、多日排序、2025 年拨回同样双时刻、ISO 解析；
   - `tests/test_reconcile.py`（6 项）：双时刻额度跨轮、额度 1 卡在查询后、
-    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期。
+    断开+重启+补跑、丢回执+重启对账去重、过期跳过、分阶段时钟部分过期；
+  - `tests/test_cleanup.py`（7 项）：正常清理先存档后删除、存档失败保留且同批
+    其余先删+后续续清、重启后续清理同批、丢回执按实际对象存档、归属不符/未终态
+    保留、对象不存在/未知计划点、补跑与清理多线程交错下已存档点绝不重建。
   - 其中“重启”用关闭并重新打开同一 SQLite 文件模拟进程重启，
-    内存 Fake API 跨重启保留 Job。
+    内存 Fake API 跨重启保留 Job；另含一个手工构造的 v1 旧库迁移验证
+    （`api_calls.round_id` 由 NOT NULL 迁为可空，旧台账不丢）。
 
 ### 2. 端到端自测（真实 HTTP + 真实进程重启）
 
 `scripts/self_test.py` 默认 `spawn-local` 模式自动拉起两个 uvicorn 进程，
-**52/52 项检查全部通过**（退出码 0），覆盖 S0–S6：
+**86/86 项检查全部通过**（退出码 0），覆盖 S0–S10：
 
 | 场景 | 验证点 | 结果 |
 |---|---|---|
@@ -280,6 +359,10 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 | S4 | **断开未落库**：台账 `request_sent=0`、API 仅 1 Job、POST 日志仅 1 条；**真实 kill 控制器进程（pid 383→389）并重启**；重启后状态恢复；补跑先 `ok_empty` 再 `ok`；最终 2 Job 无重复 | ✅ 13 项 |
 | S5 | **建成丢回执**：失败调用保留 HTTP 201；API 侧已有 2 Job、2 条 POST；**真实重启（pid 389→395）**；对账轮仅 1 次 `query/ok_found`；第一点全程仅 1 次创建调用 | ✅ 11 项 |
 | S6 | 三日 4 时刻；每轮额度 3 经 4 轮（3/3/3/2 次调用）全部建成；Job 名含 `20261031t0530z / 20261101t0530z / 20261101t0630z / 20261102t0630z`；每轮不超额度 | ✅ |
+| S7 | **批量清理正常路径**：先存档（实际 Job 名/完成时间/终态/完整对象）后 DELETE，API 收到 2 次 200 DELETE 后 Job 清空；清理后补跑 0 调用不重建；**真实重启控制器**后重提同一批，两项 `already_deleted_archived` 且不新增 DELETE，存档仍可查 | ✅ 13 项 |
+| S8 | **模拟存档失败**：故障项 `archive_failed_job_kept`、无存档无 DELETE、Job 保留；同批另一项正常先删（仅 1 次 DELETE）；后续批次续清故障项成功、已删项幂等；最终 API 清空 | ✅ 10 项 |
+| S9 | **清理与补跑并发交错**（线程池各 6 次请求）：两个计划点最终均 `archived` 不回退，API 无 Job、无重建 POST，存档删除状态均为 deleted | ✅ 7 项 |
+| S10 | **丢回执直接清理**：不经过重启对账，按 API 实际对象存档（`source=live_api_object`）并删除；未知 slot_uid/空清单均 422；重新配置后旧存档随场景清空 | ✅ 6 项 |
 
 证据文件：
 
@@ -287,13 +370,15 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 - 完整控制台输出（含两次真实重启的 PID 与全部 PASS 明细）：
   [`docs/selftest-console.log`](docs/selftest-console.log)
 - 另以 `scripts/run_local.sh` 起常驻栈、用 `--base-url/--api-base` 远程模式
-  跑同一套脚本：**52/52 通过**（该模式重启走 `POST /api/controller/restart`）。
+  跑同一套脚本：**86/86 通过**（该模式重启走 `POST /api/controller/restart`）。
 - 手工边界检查：错误停摆顺序/空推进/`quota=0`/非法故障模式均 422，
   未到恢复时刻跑轮次 409，未知轮次 404，`GET /api/report` 返回中文 Markdown；
+  清理侧未知/空 `slot_uids` 422、模拟 API DELETE 幂等（首次 200、再次 404）；
   `docker-compose.yml` 通过 YAML 解析与服务/依赖/环境变量结构校验。
 
-**题目点名的两项自测均已实测通过**：双时刻分别建成（S1/S6），
-断开后重启补跑且不重复（S4）；丢回执重启对账（S5）为额外加固验证。
+**题目点名的自测均已实测通过**：双时刻分别建成（S1/S6），
+断开后重启补跑且不重复（S4）；丢回执重启对账（S5）；
+正常清理（S7）、存档失败后续清（S8）、清理与补跑交错（S9）三项清理要求全部覆盖。
 
 ---
 
@@ -310,26 +395,29 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 ├── app/
 │   ├── settings.py             # 环境变量与默认演练场景
 │   ├── timeplan.py             # 纽约 DST 双 01:30 -> UTC 瞬间（含往返校验）
-│   ├── schemas.py              # /docs 请求模型与校验
-│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots/rounds/calls/fault/events）
-│   ├── k8s_store.py            # 模拟 API SQLite（k8s_jobs + 请求日志，唯一约束）
-│   ├── k8s_client.py           # httpx 客户端、两类故障注入、Job 清单构造
-│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/先查后建/状态流转
-│   ├── api_server.py           # 模拟 K8s API FastAPI（:8001）
-│   └── main.py                 # 控制器 FastAPI（:8000，/docs 与全部查询端点）
+│   ├── schemas.py              # /docs 请求模型与校验（含清理批次 CleanupBatchIn）
+│   ├── controller_db.py        # 控制器 SQLite（config/clock/slots/rounds/calls/fault/events
+│   │                           #   + job_archives/cleanup_batches/cleanup_items，含 v1->v2 迁移）
+│   ├── k8s_store.py            # 模拟 API SQLite（k8s_jobs + 请求日志 + DELETE，唯一约束）
+│   ├── k8s_client.py           # httpx 客户端、两类故障注入、Job 清单构造、GET/DELETE Job
+│   ├── reconcile.py            # 轮次引擎：过期清扫/额度/先查后建/archived 终态护栏
+│   ├── cleanup.py              # 批量清理引擎：归属/终态校验 -> 先存档后删除 -> 重启续清
+│   ├── api_server.py           # 模拟 K8s API FastAPI（:8001，含 DELETE Job）
+│   └── main.py                 # 控制器 FastAPI（:8000，/docs、轮次与清理全部端点）
 ├── scripts/
-│   ├── self_test.py            # 52 项 E2E（spawn 自动双进程+真实重启 / remote / --docker）
+│   ├── self_test.py            # 86 项 E2E（spawn 自动双进程+真实重启 / remote / --docker）
 │   └── run_local.sh            # 本地双进程一键启动
 ├── tests/
 │   ├── test_timeplan.py        # 7 项时区测试
-│   └── test_reconcile.py       # 6 项轮次/故障/重启测试
+│   ├── test_reconcile.py       # 6 项轮次/故障/重启测试
+│   └── test_cleanup.py         # 7 项清理/存档/故障/交错测试
 └── docs/
     ├── selftest-report.md      # 最近一次 E2E 逐项报告
     └── selftest-console.log    # 最近一次 E2E 完整控制台日志
 ```
 
 交付前已核对：`python -m compileall` 与两应用导入均通过；
-`pytest` 13/13；E2E 52/52；工作区无残留测试进程与临时数据库
+`pytest` 20/20；E2E 86/86；工作区无残留测试进程与临时数据库
 （自测数据在 `/tmp/cron-drill-selftest-*`，仓库内不产生 `data/`）。
 
 ---
@@ -355,8 +443,9 @@ Uvicorn 0.34.0、httpx 0.28.1、Pydantic 2.10.4、pytest 8.3.4；
 3. **虚拟时钟手动推进、轮次显式触发**：这是题目“推进时钟 + 每轮设额度”的
    演练形态，没有后台定时 worker 自动跑轮；接入真实 CronJob 控制器时，
    `run_round` 的对账逻辑可直接复用，时钟换成真实时间与 `startingDeadlineSeconds`。
-4. **模拟 K8s API 只覆盖 Job 最小表面**（list/create/get + 等值标签选择器、
-   K8s 风格 409/404 响应），不执行容器、不涉及 RBAC/etcd/真实 CronJob 控制器；
+4. **模拟 K8s API 只覆盖 Job 最小表面**（list/create/get/delete + 等值标签选择器、
+   K8s 风格 409/404 响应），不执行容器、不涉及 RBAC/etcd/真实 CronJob 控制器、
+   不实现 propagationPolicy/优雅删除等完整删除语义；
    Job 清单中的 `bitnami/kubectl` 巡检命令不会真正拉取执行。
 5. 未配置 ruff/mypy/CI；未做浏览器级 Swagger 点击自动化（已校验 `/docs`
    返回 200、OpenAPI 含端点与预填示例）。

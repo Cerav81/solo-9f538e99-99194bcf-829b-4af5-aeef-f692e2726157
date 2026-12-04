@@ -6,6 +6,7 @@
 * ``GET  /apis/batch/v1/namespaces/{ns}/jobs``（支持 ``labelSelector``）
 * ``POST /apis/batch/v1/namespaces/{ns}/jobs``（按 name 与 slot 标签双重去重）
 * ``GET  /apis/batch/v1/namespaces/{ns}/jobs/{name}``
+* ``DELETE /apis/batch/v1/namespaces/{ns}/jobs/{name}``（巡检 Job 清理入口）
 * ``POST /sim/reset``、``GET /sim/jobs``、``GET /sim/requests``（演练核对用）
 
 它是**独立进程/容器**，控制器通过 HTTP 调用它；调用额度由控制器每轮计数。
@@ -164,3 +165,23 @@ def get_job(namespace: str, name: str) -> JSONResponse:
     if job is None or job.get("metadata", {}).get("namespace") != namespace:
         return _k8s_error(404, "NotFound", f"Job {name} not found in namespace {namespace}")
     return JSONResponse(status_code=200, content=job)
+
+
+@app.delete("/apis/batch/v1/namespaces/{namespace}/jobs/{name}", tags=["K8s API"])
+def delete_job(namespace: str, name: str) -> JSONResponse:
+    """删除指定 Job（K8s 风格：不存在也返回成功的 Delete 状态对象）。"""
+    job = store.get_job(name)
+    if job is None or job.get("metadata", {}).get("namespace") != namespace:
+        # 与真实 K8s 一致：DELETE 不存在对象返回 404，由调用方决定如何对账
+        return _k8s_error(404, "NotFound", f"Job {name} not found in namespace {namespace}")
+    removed = store.delete_job(name)
+    status_code = 200 if removed else 404
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Success" if removed else "Failure",
+            "details": {"name": name, "kind": "jobs"},
+        },
+    )

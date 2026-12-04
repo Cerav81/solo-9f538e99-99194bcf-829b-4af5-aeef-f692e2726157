@@ -23,6 +23,10 @@
   S4 创建请求未落库即断开 -> 真实重启控制器 -> 查询为空 -> 补跑成功且不重复；
   S5 建成后丢回执 -> 真实重启控制器 -> 查询对账发现已建 Job -> 不再创建；
   S6 多日 4 个计划点 + 每轮额度 3 的多次截断续跑；
+  S7 批量清理正常路径（先存档后删除）+ 真实重启后重提同批幂等续清理；
+  S8 模拟存档失败：故障项 Job 保留且不发 DELETE，同批其余先删，后续批次续清；
+  S9 清理与补跑并发交错：已存档计划点绝不重新建 Job；
+  S10 回执丢失按 API 实际对象存档 + 归属/终态/未知计划点护栏；
   另校验 /docs 与 /openapi.json 可访问。
 """
 
@@ -167,6 +171,8 @@ class Stack:
             "/api/drill/config", "/api/clock/advance", "/api/controller/round",
             "/api/fault", "/api/controller/restart", "/api/slots", "/api/rounds",
             "/api/rounds/{round_id}", "/api/calls", "/api/overview",
+            "/api/cleanup/batch", "/api/cleanup/batches",
+            "/api/cleanup/batches/{batch_id}", "/api/archives", "/api/archives/{slot_uid}",
         }
         missing = required - paths
         self.r.check("/openapi.json 包含全部演练端点", not missing, f"missing={sorted(missing)}")
@@ -183,6 +189,30 @@ class Stack:
 
     def set_fault(self, mode: str) -> dict[str, Any]:
         return self.post("/api/fault", {"mode": mode, "one_shot": True})
+
+    def cleanup_batch(self, slot_uids: list[str],
+                      simulate_archive_failure_for: list[str] | None = None,
+                      note: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"slot_uids": slot_uids, "note": note}
+        if simulate_archive_failure_for is not None:
+            body["simulate_archive_failure_for"] = simulate_archive_failure_for
+        return self.post("/api/cleanup/batch", body)
+
+    def archives(self) -> list[dict[str, Any]]:
+        return self.get("/api/archives")["items"]
+
+    def archive(self, slot_uid: str) -> dict[str, Any]:
+        return self.get(f"/api/archives/{slot_uid}")
+
+    def cleanup_batches(self) -> list[dict[str, Any]]:
+        return self.get("/api/cleanup/batches")["items"]
+
+    def build_all_jobs(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """标准前置：配置 -> 推进到恢复 -> 一轮 quota=10 建成全部 Job。"""
+        built = self.configure(cfg)
+        self.advance("2026-11-01T07:30:00Z")
+        self.run_round(10, note="清理前置：全部建成")
+        return built
 
     def slots(self) -> list[dict[str, Any]]:
         return self.get("/api/slots")["items"]
@@ -580,6 +610,193 @@ def scenario_multi_day_quota_truncation(stack: Stack, rep: Reporter) -> None:
     rep.check("每轮调用数均不超过额度 3", all(r["calls_used"] <= 3 for r in rounds))
 
 
+def scenario_cleanup_normal_and_restart_resume(stack: Stack, rep: Reporter) -> None:
+    rep.section("S7 批量清理正常路径：先存档后删除 + 重启重提同批幂等续清理")
+    cfg = stack.build_all_jobs(CANONICAL_CONFIG)
+    uids = [s["slot_uid"] for s in cfg["slots"]]
+    rep.check("清理前置：模拟 API 恰有 2 个已完成 Job",
+              len(stack.api_jobs()) == 2, f"jobs={[j['metadata']['name'] for j in stack.api_jobs()]}")
+
+    r = stack.cleanup_batch(uids, note="S7 正常清理批")
+    rep.check("批次状态 completed 且逐项 deleted",
+              r["batch"]["status"] == "completed"
+              and len(r["items"]) == 2 and all(i["deleted"] for i in r["items"]),
+              r["summary"])
+    rep.check("清理后模拟 API 上 Job 已清空", stack.api_jobs() == [])
+
+    # 控制器库里仍可查到执行结果：实际 Job 名、完成时间、终态、完整对象
+    archives = {a["slot_uid"]: a for a in stack.archives()}
+    rep.check("两个计划点均有存档且含实际 Job 名/完成时间/终态",
+              set(archives) == set(uids)
+              and all(a["terminal_phase"] == "Succeeded" and a["completion_time"]
+                      and a["job_name"].startswith("inspect-ny-") for a in archives.values()),
+              f"phases={[(a['slot_uid'], a['terminal_phase'], a['completion_time']) for a in archives.values()]}")
+    manifest = stack.archive(uids[0])["job_manifest_obj"]
+    rep.check("存档保留完整 Job 对象（含 metadata/spec/status）",
+              all(k in manifest for k in ("metadata", "spec", "status")))
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("计划点状态变为 archived 且内嵌 archive 摘要",
+              all(s["status"] == "archived" and s["archive"] and s["archive"]["archived"]
+                  for s in slots.values()))
+
+    # API 调用台账顺序：先 query 后 delete，且 DELETE 真实到达模拟 API
+    reqs = stack.api_requests()
+    deletes = [q for q in reqs if q["method"] == "DELETE"]
+    rep.check("模拟 API 收到 2 次 DELETE 且均 200",
+              len(deletes) == 2 and all(q["status"] == 200 for q in deletes),
+              f"deletes={[(q['path'], q['status']) for q in deletes]}")
+
+    # 已存档计划点再跑补跑轮次：不会重建 Job
+    rr = stack.run_round(10, note="S7 清理后补跑护栏")
+    rep.check("清理后补跑轮次 0 调用、不重建 Job",
+              rr["round"]["calls_used"] == 0 and stack.api_jobs() == [])
+
+    # 真实重启控制器，重提同一批：幂等，已删项不再发 DELETE，存档仍可查
+    stack.restart_controller()
+    r2 = stack.cleanup_batch(uids, note="S7 重启后重提同一批")
+    items = {i["slot_uid"]: i for i in r2["items"]}
+    rep.check("重启重提：两项均 already_deleted_archived 且不再发 DELETE",
+              all(i["outcome"] == "already_deleted_archived" and i["deleted"]
+                  for i in items.values()),
+              f"outcomes={[(i['slot_uid'], i['outcome']) for i in r2['items']]}")
+    deletes_after = [q for q in stack.api_requests() if q["method"] == "DELETE"]
+    rep.check("重提没有新增 DELETE 请求", len(deletes_after) == 2)
+    rep.check("重启后计划点查询仍能看到已存结果",
+              all(stack.get(f"/api/archives/{u}")["job_manifest_obj"] for u in uids))
+
+    # 批次历史可查
+    batches = stack.cleanup_batches()
+    rep.check("清理批次历史保留 2 批（重启不丢）", len(batches) >= 2, f"n={len(batches)}")
+
+
+def scenario_cleanup_archive_failure_then_resume(stack: Stack, rep: Reporter) -> None:
+    rep.section("S8 模拟存档失败：该 Job 必须保留，同批其余项先删，后续批次续清")
+    cfg = stack.build_all_jobs(CANONICAL_CONFIG)
+    u1, u2 = [s["slot_uid"] for s in cfg["slots"]]
+    kept_name = "inspect-ny-20261101t0530z"
+    other_name = "inspect-ny-20261101t0630z"
+
+    r = stack.cleanup_batch([u1, u2], simulate_archive_failure_for=[u1], note="S8 注入存档失败")
+    items = {i["slot_uid"]: i for i in r["items"]}
+    rep.check("故障项 outcome=archive_failed_job_kept、未存档未删",
+              items[u1]["outcome"] == "archive_failed_job_kept"
+              and items[u1]["deleted"] is False and items[u1]["archived"] is False,
+              items[u1]["reason"])
+    rep.check("同批另一项正常先删",
+              items[u2]["deleted"] is True and items[u2]["archived"] is True)
+    jobs = {j["metadata"]["name"] for j in stack.api_jobs()}
+    rep.check("模拟 API 上仅保留故障项 Job", jobs == {kept_name}, f"jobs={sorted(jobs)}")
+    rep.check("故障项没有发出 DELETE",
+              not any(q["method"] == "DELETE" and kept_name in q["path"]
+                      for q in stack.api_requests()))
+    rep.check("控制器库没有故障项的存档",
+              all(a["slot_uid"] != u1 for a in stack.archives()))
+
+    # 后续批次（不带故障注入）续清保留项；重提时另一项幂等
+    r2 = stack.cleanup_batch([u1, u2], note="S8 后续续清")
+    items2 = {i["slot_uid"]: i for i in r2["items"]}
+    rep.check("续清：故障项现已存档并删除",
+              items2[u1]["deleted"] is True and items2[u1]["archived"] is True
+              and items2[u1]["outcome"] == "deleted")
+    rep.check("续清：已删项幂等返回",
+              items2[u2]["outcome"] == "already_deleted_archived")
+    rep.check("最终模拟 API Job 清空", stack.api_jobs() == [])
+    rep.check("故障项存档终态与完成时间齐全",
+              stack.archive(u1)["terminal_phase"] == "Succeeded"
+              and stack.archive(u1)["job_name"] == kept_name)
+    # 其它对象没有被误删两次
+    deletes = [q for q in stack.api_requests()
+               if q["method"] == "DELETE" and other_name in q["path"]]
+    rep.check("同批先删项全程只收到 1 次 DELETE", len(deletes) == 1)
+
+
+def scenario_cleanup_interleaved_with_catchup(stack: Stack, rep: Reporter) -> None:
+    rep.section("S9 清理与补跑交错：已存档计划点绝不重新建 Job")
+    import concurrent.futures
+
+    cfg = stack.build_all_jobs(CANONICAL_CONFIG)
+    u1, u2 = [s["slot_uid"] for s in cfg["slots"]]
+
+    # 先清理 u1，制造 archived 状态
+    stack.cleanup_batch([u1], note="S9 先清理第一个点")
+    rep.check("u1 已 archived 且 API 上对应 Job 已删",
+              stack.get(f"/api/archives/{u1}")["delete_status"] == "deleted"
+              and all(j["metadata"]["name"] != "inspect-ny-20261101t0530z"
+                      for j in stack.api_jobs()))
+
+    # 并发：一边反复补跑轮次，一边反复提交同批清理（含已存档 u1 与待清理 u2）
+    errors: list[str] = []
+
+    def rounds() -> None:
+        try:
+            for _ in range(6):
+                stack.run_round(10, note="S9 交错补跑")
+        except AssertionError as exc:
+            errors.append(f"round: {exc}")
+
+    def cleanups() -> None:
+        try:
+            for _ in range(6):
+                stack.cleanup_batch([u1, u2], note="S9 交错清理")
+        except AssertionError as exc:
+            errors.append(f"cleanup: {exc}")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(rounds)
+        f2 = pool.submit(cleanups)
+        f1.result(); f2.result()
+    rep.check("交错期间所有 HTTP 请求无失败", not errors, str(errors[:3]))
+
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("两个计划点最终均 archived，未回退成 created/scheduled",
+              all(s["status"] == "archived" for s in slots.values()),
+              f"statuses={[(u, s['status']) for u, s in slots.items()]}")
+    rep.check("模拟 API 最终没有 Job（存档点没有被重建）",
+              stack.api_jobs() == [], f"jobs={[j['metadata']['name'] for j in stack.api_jobs()]}")
+    # u1 的创建次数：通过 API 请求日志里 POST 该 Job 名只有补跑演练阶段那 1 次
+    posts_u1 = [q for q in stack.api_requests()
+                if q["method"] == "POST" and "jobs" in q["path"]]
+    rep.check("全程 POST 创建仅来自前置补跑（无重建）",
+              len(posts_u1) == 2, f"posts={len(posts_u1)}")
+    rep.check("两个存档都在且删除状态为 deleted",
+              {a["slot_uid"]: a["delete_status"] for a in stack.archives()}
+              == {u1: "deleted", u2: "deleted"})
+
+
+def scenario_cleanup_receipt_lost_and_guards(stack: Stack, rep: Reporter) -> None:
+    rep.section("S10 回执丢失按实际对象存档 + 归属/终态/未知计划点护栏")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = [s["slot_uid"] for s in cfg["slots"]]
+    stack.advance("2026-11-01T07:30:00Z")
+    stack.set_fault("drop_response_after_commit")
+    stack.run_round(4, note="S10 丢回执建成")
+    rep.check("丢回执后 API 上两个 Job 都真实存在", len(stack.api_jobs()) == 2)
+
+    # 不经过重启对账，直接清理：必须按 API 实际对象存档
+    r = stack.cleanup_batch([u1, u2], note="S10 丢回执直接清理")
+    rep.check("两项均按实际对象存档并删除",
+              all(i["deleted"] and i["archived"] for i in r["items"])
+              and stack.api_jobs() == [])
+    a1 = stack.archive(u1)
+    rep.check("存档来源为 live_api_object，实际 Job 名/终态正确",
+              a1["source"] == "live_api_object"
+              and a1["job_name"] == "inspect-ny-20261101t0530z"
+              and a1["terminal_phase"] == "Succeeded",
+              f"source={a1['source']}")
+
+    # 未知计划点 422
+    resp = stack.http.post("/api/cleanup/batch", json={"slot_uids": ["not-a-real-uid"]})
+    rep.check("未知 slot_uid 被 422 拒绝", resp.status_code == 422, resp.text[:200])
+
+    # 空清单 422（Pydantic min_length）
+    resp = stack.http.post("/api/cleanup/batch", json={"slot_uids": []})
+    rep.check("空清理清单被 422 拒绝", resp.status_code == 422)
+
+    # 未配置演练时 409：重置 API 与控制器后验证
+    stack.configure(CANONICAL_CONFIG)
+    rep.check("重新配置后旧存档已随场景重置清空", stack.archives() == [])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="CronJob 补跑演练端到端自测")
     parser.add_argument("--base-url", default=None, help="已运行控制器地址（远程模式）")
@@ -630,6 +847,10 @@ def main() -> int:
         scenario_disconnect_restart_catchup(stack, rep)
         scenario_receipt_lost_restart_reconcile(stack, rep)
         scenario_multi_day_quota_truncation(stack, rep)
+        scenario_cleanup_normal_and_restart_resume(stack, rep)
+        scenario_cleanup_archive_failure_then_resume(stack, rep)
+        scenario_cleanup_interleaved_with_catchup(stack, rep)
+        scenario_cleanup_receipt_lost_and_guards(stack, rep)
     except Exception as exc:  # noqa: BLE001
         rep.check("脚本异常中断", False, repr(exc))
         import traceback

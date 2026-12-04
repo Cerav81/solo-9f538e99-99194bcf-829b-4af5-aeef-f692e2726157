@@ -99,3 +99,30 @@ class FaultIn(BaseModel):
         ),
     )
     one_shot: bool = Field(default=True, description="是否一次性触发（默认是）")
+
+
+class CleanupBatchIn(BaseModel):
+    """巡检 Job 批量清理请求：按本次演练的计划点 ID（slot_uid）选 Job。"""
+
+    slot_uids: list[str] = Field(
+        ...,
+        min_length=1,
+        description=(
+            "本批要清理的计划点 ID（GET /api/slots 中的 slot_uid）。"
+            "只清理模拟 API Server 上归属相符且已完成的 Job。"
+        ),
+        examples=[["0130-20261101T0530Z", "0130-20261101T0630Z"]],
+    )
+    simulate_archive_failure_for: list[str] | None = Field(
+        default=None,
+        description=(
+            "可选：指定本批中哪些 slot_uid 模拟“存档失败”（控制器写 SQLite 前失败）。"
+            "这些 Job 必须保留、不发 DELETE；同批其余项可正常先删。"
+        ),
+        examples=[["0130-20261101T0530Z"]],
+    )
+    note: str | None = Field(
+        default=None,
+        description="本批备注（可选）",
+        examples=["演练结束，批量清理巡检 Job"],
+    )

@@ -122,6 +122,12 @@ class K8sStore:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) AS c FROM k8s_jobs").fetchone()["c"])
 
+    def delete_job(self, name: str) -> bool:
+        """按名字删除 Job；返回是否真的删到了对象（不存在返回 False）。"""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM k8s_jobs WHERE name=?", (name,))
+            return cur.rowcount > 0
+
     def reset(self) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM k8s_jobs")

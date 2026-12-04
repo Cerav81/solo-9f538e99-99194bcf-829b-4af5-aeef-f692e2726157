@@ -30,7 +30,7 @@ from .k8s_client import (
 )
 from .timeplan import parse_iso_utc, to_iso_utc
 
-TERMINAL_STATUSES = {"created", "skipped_expired"}
+TERMINAL_STATUSES = {"created", "skipped_expired", "archived"}
 RETRYABLE_STATUSES = {"scheduled", "failed", "uncertain"}
 
 
@@ -162,6 +162,16 @@ def _process_slot(
     """处理单个计划点；通过 ``used_holder[0]`` 回写本轮已用调用数。"""
     uid = slot["slot_uid"]
     query_path = f"/apis/batch/v1/namespaces/{namespace}/jobs"
+
+    # 硬性护栏：已存档的计划点（Job 结果已落控制器库并可能已删除）绝不允许再建 Job，
+    # 即使清理与补跑轮次同时发起（HTTP 层另有动作锁串行化，二者构成双保险）。
+    if slot["status"] == "archived" or store.get_archive(uid) is not None:
+        return {
+            "slot_uid": uid, "job_name": slot["job_name"],
+            "utc_scheduled": slot["utc_scheduled"],
+            "outcome": "blocked_already_archived", "status": "archived",
+            "calls_in_slot": 0, "_calls_used": used(), "count_key": "reconciled",
+        }
 
     def used() -> int:
         return used_holder[0]

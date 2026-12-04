@@ -56,6 +56,16 @@ class AlreadyExists(K8sClientError):
         self.name = name
 
 
+class JobNotFound(K8sClientError):
+    """GET/DELETE 目标 Job 在模拟 API Server 上不存在（HTTP 404）。"""
+
+    code = "not_found"
+
+    def __init__(self, name: str):
+        super().__init__(f"Job {name} not found", http_status=404)
+        self.name = name
+
+
 def build_job_manifest(slot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     """根据计划点构造 K8s Job 清单；name 与 slot-uid 都是稳定幂等键。"""
     local_desc = (
@@ -211,3 +221,41 @@ class DrillK8sClient:
             )
 
         return job
+
+    def get_job(self, name: str, namespace: str) -> dict[str, Any]:
+        """按名字读取单个 Job；404 抛 :class:`JobNotFound`，其他错误抛 K8sClientError。"""
+        path = f"{self._jobs_path(namespace)}/{name}"
+        try:
+            resp = self._http.get(path)
+        except httpx.HTTPError as exc:
+            raise K8sClientError(f"连接 API Server 失败: {exc!r}") from exc
+        if resp.status_code == 404:
+            raise JobNotFound(name)
+        if resp.status_code >= 400:
+            raise K8sClientError(
+                f"读取 Job 失败 {resp.status_code}: {resp.text[:300]}",
+                http_status=resp.status_code,
+            )
+        return resp.json()
+
+    def delete_job(self, name: str, namespace: str) -> dict[str, Any]:
+        """删除单个 Job；API 已不存在（404）视为删除成功（幂等删除）。"""
+        path = f"{self._jobs_path(namespace)}/{name}"
+        try:
+            resp = self._http.request("DELETE", path)
+        except httpx.HTTPError as exc:
+            raise K8sClientError(f"连接 API Server 失败: {exc!r}") from exc
+        if resp.status_code == 404:
+            # 目标已经不在 API Server 上：对“清理”而言等价于删除完成
+            return {"status": "Success", "name": name, "already_absent": True}
+        if resp.status_code >= 400:
+            raise K8sClientError(
+                f"删除 Job 失败 {resp.status_code}: {resp.text[:300]}",
+                http_status=resp.status_code,
+            )
+        try:
+            body = resp.json()
+        except json.JSONDecodeError:
+            body = {"status": "Success", "name": name}
+        body.setdefault("name", name)
+        return body
